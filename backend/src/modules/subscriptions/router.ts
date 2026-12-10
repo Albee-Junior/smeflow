@@ -2,6 +2,7 @@ import { Router } from 'express'
 import type { Pool } from 'pg'
 import { z } from 'zod'
 import { audit, fail, getBusinessId, getUserId } from '../shared.js'
+import { requireBusinessPermission } from '../../middleware/businessPermission.js'
 
 export function createSubscriptionsRouter(pool: Pool) {
   const router = Router()
@@ -45,7 +46,7 @@ export function createSubscriptionsRouter(pool: Pool) {
       response.json({ success: true, data: result.rows[0] })
     } catch (error) { next(error) }
   })
-  router.patch('/current', async (request, response, next) => {
+  router.patch('/current', requireBusinessPermission(pool, 'subscriptions.manage'), async (request, response, next) => {
     const parsed = z.object({
       planCode: z.string().trim().min(1).max(80).optional(),
       billingCycle: z.enum(['monthly', 'yearly']).optional(),

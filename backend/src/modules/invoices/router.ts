@@ -3,28 +3,31 @@ import { Router } from 'express'
 import type { Pool } from 'pg'
 import { z } from 'zod'
 import { audit, fail, getBusinessId, getUserId, pagination } from '../shared.js'
+import { financialDecimalSchema, fromScaled, multiplyScaled, positiveFinancialDecimalSchema, toScaled } from '../../financial/decimal.js'
+import { idempotencyPayloadHash } from '../../financial/idempotency.js'
 
 const invoiceSchema = z.object({
   customerId: z.string().uuid(),
   issueDate: z.string().date(),
   dueDate: z.string().date(),
   currency: z.string().trim().length(3).optional().default('GHS'),
-  discountAmount: z.coerce.number().min(0).optional().default(0),
+  discountAmount: financialDecimalSchema.optional().default('0'),
   notes: z.string().trim().max(5000).optional().nullable(),
   paymentTerms: z.string().trim().max(1000).optional().nullable(),
   items: z.array(z.object({
     description: z.string().trim().min(1).max(500),
     productId: z.string().uuid().optional().nullable(),
-    quantity: z.coerce.number().positive(),
-    unitPrice: z.coerce.number().min(0),
-    discountAmount: z.coerce.number().min(0).optional().default(0),
-    taxAmount: z.coerce.number().min(0).optional().default(0),
+    quantity: positiveFinancialDecimalSchema,
+    unitPrice: financialDecimalSchema,
+    discountAmount: financialDecimalSchema.optional().default('0'),
+    taxAmount: financialDecimalSchema.optional().default('0'),
   })).min(1).max(100),
 })
 const paymentSchema = z.object({
-  amount: z.coerce.number().positive(),
+  amount: positiveFinancialDecimalSchema,
   method: z.enum(['Cash', 'Mobile Money', 'Bank Transfer', 'Other']),
   reference: z.string().trim().max(200).optional(),
+  idempotencyKey: z.string().trim().min(1).max(200),
 })
 
 export function createInvoicesRouter(pool: Pool) {
@@ -56,24 +59,29 @@ export function createInvoicesRouter(pool: Pool) {
       await client.query('BEGIN')
       const customer = await client.query('SELECT 1 FROM customers WHERE business_id = $1 AND id = $2 AND status = \'Active\'', [getBusinessId(response), input.customerId])
       if (!customer.rowCount) { await client.query('ROLLBACK'); fail(response, 400, 'INVALID_CUSTOMER', 'Customer is not available in this business.'); return }
-      let subtotal = 0
-      let tax = 0
+      let subtotal = 0n
+      let tax = 0n
+      let itemDiscounts = 0n
       const items = input.items.map((item) => {
-        const gross = item.quantity * item.unitPrice
-        if (item.discountAmount > gross) throw new Error('ITEM_DISCOUNT_EXCEEDS_AMOUNT')
+        const gross = multiplyScaled(toScaled(item.quantity), toScaled(item.unitPrice))
+        const discount = toScaled(item.discountAmount)
+        const itemTax = toScaled(item.taxAmount)
+        if (discount > gross) throw new Error('ITEM_DISCOUNT_EXCEEDS_AMOUNT')
         subtotal += gross
-        tax += item.taxAmount
-        return { ...item, lineTotal: gross - item.discountAmount + item.taxAmount }
+        itemDiscounts += discount
+        tax += itemTax
+        return { ...item, lineTotal: fromScaled(gross - discount + itemTax) }
       })
-      if (input.discountAmount > subtotal) { await client.query('ROLLBACK'); fail(response, 400, 'INVALID_DISCOUNT', 'Invoice discount cannot exceed subtotal.'); return }
-      const total = Math.max(0, subtotal - input.discountAmount + tax)
+      const invoiceDiscount = toScaled(input.discountAmount)
+      if (invoiceDiscount + itemDiscounts > subtotal) { await client.query('ROLLBACK'); fail(response, 400, 'INVALID_DISCOUNT', 'Discounts cannot exceed invoice subtotal.'); return }
+      const total = subtotal - itemDiscounts - invoiceDiscount + tax
       const invoiceNumber = `INV-${Date.now()}-${randomUUID().slice(0, 8).toUpperCase()}`
       const invoice = await client.query(
         `INSERT INTO invoices(business_id, customer_id, invoice_number, issue_date, due_date, currency, subtotal,
           discount_amount, tax_amount, total, amount_paid, outstanding_amount, status, notes, payment_terms, created_by)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,0,$10,'Sent',$11,$12,$13) RETURNING id, invoice_number AS "invoiceNumber", total, outstanding_amount AS "outstandingAmount"`,
-        [getBusinessId(response), input.customerId, invoiceNumber, input.issueDate, input.dueDate, input.currency, subtotal,
-          input.discountAmount, tax, total, input.notes ?? null, input.paymentTerms ?? null, getUserId(response)],
+        [getBusinessId(response), input.customerId, invoiceNumber, input.issueDate, input.dueDate, input.currency, fromScaled(subtotal),
+          fromScaled(invoiceDiscount), fromScaled(tax), fromScaled(total), input.notes ?? null, input.paymentTerms ?? null, getUserId(response)],
       )
       const invoiceId = invoice.rows[0]!.id as string
       for (const item of items) {
@@ -116,34 +124,57 @@ export function createInvoicesRouter(pool: Pool) {
   })
 
   router.post('/:id/payments', async (request, response, next) => {
-    const parsed = paymentSchema.safeParse(request.body)
+    const body = request.body && typeof request.body === 'object' ? request.body as Record<string, unknown> : {}
+    const parsed = paymentSchema.safeParse({ ...body, idempotencyKey: request.get('Idempotency-Key') ?? body.idempotencyKey })
     if (!parsed.success) { fail(response, 400, 'VALIDATION_ERROR', 'Invalid invoice payment.', parsed.error.flatten()); return }
+    const payloadHash = idempotencyPayloadHash({
+      invoiceId: request.params.id,
+      amount: parsed.data.amount,
+      method: parsed.data.method,
+      reference: parsed.data.reference ?? null,
+    })
     const client = await pool.connect()
     try {
       await client.query('BEGIN')
+      await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [`${getBusinessId(response)}:invoice-payment:${parsed.data.idempotencyKey}`])
       const locked = await client.query<{ total: string; amount_paid: string; status: string }>(
         'SELECT total, amount_paid, status FROM invoices WHERE business_id = $1 AND id = $2 FOR UPDATE',
         [getBusinessId(response), request.params.id],
       )
       if (!locked.rowCount) { await client.query('ROLLBACK'); fail(response, 404, 'INVOICE_NOT_FOUND', 'Invoice not found.'); return }
       if (locked.rows[0]!.status === 'Cancelled') { await client.query('ROLLBACK'); fail(response, 409, 'INVOICE_CANCELLED', 'Cancelled invoices cannot receive payments.'); return }
-      const total = Number(locked.rows[0]!.total)
-      const paid = Number(locked.rows[0]!.amount_paid) + parsed.data.amount
-      if (paid > total) { await client.query('ROLLBACK'); fail(response, 409, 'PAYMENT_EXCEEDS_BALANCE', 'Payment exceeds the outstanding balance.', { due: total - Number(locked.rows[0]!.amount_paid) }); return }
+      const previousPayment = await client.query<{ id: string; invoice_id: string; idempotency_payload_hash: string | null }>(
+        "SELECT id, invoice_id, idempotency_payload_hash FROM payments WHERE business_id = $1 AND payment_type = 'Invoice' AND idempotency_key = $2",
+        [getBusinessId(response), parsed.data.idempotencyKey],
+      )
+      if (previousPayment.rowCount) {
+        if (previousPayment.rows[0]!.invoice_id !== request.params.id || previousPayment.rows[0]!.idempotency_payload_hash !== payloadHash) {
+          await client.query('ROLLBACK')
+          fail(response, 409, 'IDEMPOTENCY_KEY_REUSED', 'This idempotency key was already used for a different invoice payment request.')
+          return
+        }
+        await client.query('COMMIT')
+        response.status(200).json({ success: true, data: { id: previousPayment.rows[0]!.id, idempotent: true } })
+        return
+      }
+      const total = toScaled(locked.rows[0]!.total)
+      const currentPaid = toScaled(locked.rows[0]!.amount_paid)
+      const paid = currentPaid + toScaled(parsed.data.amount)
+      if (paid > total) { await client.query('ROLLBACK'); fail(response, 409, 'PAYMENT_EXCEEDS_BALANCE', 'Payment exceeds the outstanding balance.', { due: fromScaled(total - currentPaid) }); return }
       await client.query(
-        `INSERT INTO payments(business_id, invoice_id, payment_type, amount, method, reference, recorded_by)
-         VALUES ($1,$2,'Invoice',$3,$4,$5,$6)`,
-        [getBusinessId(response), request.params.id, parsed.data.amount, parsed.data.method, parsed.data.reference ?? null, getUserId(response)],
+        `INSERT INTO payments(business_id, invoice_id, payment_type, amount, method, reference, recorded_by, idempotency_key, idempotency_payload_hash)
+         VALUES ($1,$2,'Invoice',$3,$4,$5,$6,$7,$8)`,
+        [getBusinessId(response), request.params.id, parsed.data.amount, parsed.data.method, parsed.data.reference ?? null, getUserId(response), parsed.data.idempotencyKey, payloadHash],
       )
       const status = paid >= total ? 'Paid' : 'Partially Paid'
       await client.query(
         `UPDATE invoices SET amount_paid = $1, outstanding_amount = total - $1, status = $2, updated_at = now()
          WHERE business_id = $3 AND id = $4`,
-        [paid, status, getBusinessId(response), request.params.id],
+        [fromScaled(paid), status, getBusinessId(response), request.params.id],
       )
       await audit(client, getBusinessId(response), getUserId(response), 'invoice.payment_recorded', 'invoice', request.params.id, { amount: parsed.data.amount })
       await client.query('COMMIT')
-      response.status(201).json({ success: true, data: { amountPaid: paid, outstandingAmount: total - paid, status } })
+      response.status(201).json({ success: true, data: { amountPaid: fromScaled(paid), outstandingAmount: fromScaled(total - paid), status } })
     } catch (error) { await client.query('ROLLBACK'); next(error) } finally { client.release() }
   })
   return router

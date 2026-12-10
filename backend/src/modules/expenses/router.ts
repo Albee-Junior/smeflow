@@ -2,11 +2,13 @@ import { Router } from 'express'
 import type { Pool } from 'pg'
 import { z } from 'zod'
 import { audit, fail, getBusinessId, getUserId, pagination } from '../shared.js'
+import { fromScaled, positiveFinancialDecimalSchema, toScaled } from '../../financial/decimal.js'
+import { idempotencyPayloadHash } from '../../financial/idempotency.js'
 
 const expenseSchema = z.object({
   title: z.string().trim().min(1).max(200),
   description: z.string().trim().max(5000).optional().nullable(),
-  amount: z.coerce.number().positive(),
+  amount: positiveFinancialDecimalSchema,
   expenseDate: z.string().date(),
   supplierId: z.string().uuid().optional().nullable(),
   categoryId: z.string().uuid().optional().nullable(),
@@ -16,9 +18,10 @@ const expenseSchema = z.object({
   notes: z.string().trim().max(5000).optional().nullable(),
 })
 const paymentSchema = z.object({
-  amount: z.coerce.number().positive(),
+  amount: positiveFinancialDecimalSchema,
   method: z.enum(['Cash', 'Mobile Money', 'Bank Transfer', 'Other']),
   reference: z.string().trim().max(200).optional(),
+  idempotencyKey: z.string().trim().min(1).max(200),
 })
 
 export function createExpensesRouter(pool: Pool) {
@@ -114,34 +117,57 @@ export function createExpensesRouter(pool: Pool) {
   })
 
   router.post('/:id/payments', async (request, response, next) => {
-    const parsed = paymentSchema.safeParse(request.body)
+    const body = request.body && typeof request.body === 'object' ? request.body as Record<string, unknown> : {}
+    const parsed = paymentSchema.safeParse({ ...body, idempotencyKey: request.get('Idempotency-Key') ?? body.idempotencyKey })
     if (!parsed.success) { fail(response, 400, 'VALIDATION_ERROR', 'Invalid expense payment.', parsed.error.flatten()); return }
+    const payloadHash = idempotencyPayloadHash({
+      expenseId: request.params.id,
+      amount: parsed.data.amount,
+      method: parsed.data.method,
+      reference: parsed.data.reference ?? null,
+    })
     const client = await pool.connect()
     try {
       await client.query('BEGIN')
+      await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [`${getBusinessId(response)}:expense-payment:${parsed.data.idempotencyKey}`])
       const locked = await client.query<{ amount: string; amount_paid: string }>(
         'SELECT amount, amount_paid FROM expenses WHERE business_id = $1 AND id = $2 AND archived = false FOR UPDATE',
         [getBusinessId(response), request.params.id],
       )
       if (!locked.rowCount) { await client.query('ROLLBACK'); fail(response, 404, 'EXPENSE_NOT_FOUND', 'Expense not found.'); return }
       const expense = locked.rows[0]!
-      const due = Number(expense.amount) - Number(expense.amount_paid)
-      if (parsed.data.amount > due) { await client.query('ROLLBACK'); fail(response, 409, 'PAYMENT_EXCEEDS_BALANCE', 'Payment exceeds the outstanding expense balance.', { due }); return }
-      const paid = Number(expense.amount_paid) + parsed.data.amount
+      const repeated = await client.query<{ id: string; expense_id: string; idempotency_payload_hash: string | null }>(
+        "SELECT id, expense_id, idempotency_payload_hash FROM payments WHERE business_id = $1 AND payment_type = 'Expense' AND idempotency_key = $2",
+        [getBusinessId(response), parsed.data.idempotencyKey],
+      )
+      if (repeated.rowCount) {
+        await client.query('ROLLBACK')
+        if (repeated.rows[0]!.expense_id !== request.params.id || repeated.rows[0]!.idempotency_payload_hash !== payloadHash) {
+          fail(response, 409, 'IDEMPOTENCY_KEY_REUSED', 'This idempotency key was already used for a different expense payment request.')
+          return
+        }
+        response.status(200).json({ success: true, data: { id: repeated.rows[0]!.id, idempotent: true } })
+        return
+      }
+      const total = toScaled(expense.amount)
+      const currentPaid = toScaled(expense.amount_paid)
+      const paid = currentPaid + toScaled(parsed.data.amount)
+      const due = total - currentPaid
+      if (paid > total) { await client.query('ROLLBACK'); fail(response, 409, 'PAYMENT_EXCEEDS_BALANCE', 'Payment exceeds the outstanding expense balance.', { due: fromScaled(due) }); return }
       await client.query(
-        `INSERT INTO payments(business_id, expense_id, payment_type, amount, method, reference, recorded_by)
-         VALUES ($1,$2,'Expense',$3,$4,$5,$6)`,
-        [getBusinessId(response), request.params.id, parsed.data.amount, parsed.data.method, parsed.data.reference ?? null, getUserId(response)],
+        `INSERT INTO payments(business_id, expense_id, payment_type, amount, method, reference, recorded_by, idempotency_key, idempotency_payload_hash)
+         VALUES ($1,$2,'Expense',$3,$4,$5,$6,$7,$8)`,
+        [getBusinessId(response), request.params.id, parsed.data.amount, parsed.data.method, parsed.data.reference ?? null, getUserId(response), parsed.data.idempotencyKey, payloadHash],
       )
       await client.query(
         `UPDATE expenses SET amount_paid = $1, payment_method = $2,
            payment_status = CASE WHEN $1 >= amount THEN 'Paid' ELSE 'Partially Paid' END, updated_at = now()
          WHERE business_id = $3 AND id = $4`,
-        [paid, parsed.data.method, getBusinessId(response), request.params.id],
+        [fromScaled(paid), parsed.data.method, getBusinessId(response), request.params.id],
       )
       await audit(client, getBusinessId(response), getUserId(response), 'expense.payment_recorded', 'expense', request.params.id, { amount: parsed.data.amount })
       await client.query('COMMIT')
-      response.status(201).json({ success: true, data: { amountPaid: paid, outstandingAmount: Number(expense.amount) - paid } })
+      response.status(201).json({ success: true, data: { amountPaid: fromScaled(paid), outstandingAmount: fromScaled(total - paid) } })
     } catch (error) { await client.query('ROLLBACK'); next(error) } finally { client.release() }
   })
 

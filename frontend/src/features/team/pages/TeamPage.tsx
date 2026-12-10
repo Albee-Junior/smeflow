@@ -1,13 +1,14 @@
 import { useMemo, useState, type FormEvent } from 'react'
 import { ArrowDownUp, Check, ChevronLeft, ChevronRight, CircleUserRound, KeyRound, MailPlus, MoreHorizontal, Pencil, Plus, Search, ShieldCheck, ShieldOff, Trash2, Users, X } from 'lucide-react'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { AuthApiError } from '../../auth/services/authApi'
+import { cancelBusinessInvitation, createBusinessInvitation, listBusinessInvitations, resendBusinessInvitation } from '../api/teamApi'
 import type { PermissionAction, PermissionMatrix, TeamInvitation, TeamMember, TeamRole } from '../types/team'
 import { emptyPermissionMatrix, permissionActions, permissionModules } from '../types/team'
 
 interface TeamPageProps {
   members: TeamMember[]
   onMembersChange: (members: TeamMember[] | ((current: TeamMember[]) => TeamMember[])) => void
-  invitations: TeamInvitation[]
-  onInvitationsChange: (invitations: TeamInvitation[] | ((current: TeamInvitation[]) => TeamInvitation[])) => void
   roles: TeamRole[]
   onRolesChange: (roles: TeamRole[] | ((current: TeamRole[]) => TeamRole[])) => void
   onNotice: (message: string) => void
@@ -16,7 +17,7 @@ interface TeamPageProps {
 const pageSize = 8
 type TeamTab = 'Members' | 'Roles & permissions'
 
-export function TeamPage({ members, onMembersChange, invitations, onInvitationsChange, roles, onRolesChange, onNotice }: TeamPageProps) {
+export function TeamPage({ members, onMembersChange, roles, onRolesChange, onNotice }: TeamPageProps) {
   const [tab, setTab] = useState<TeamTab>('Members')
   const [query, setQuery] = useState('')
   const [roleFilter, setRoleFilter] = useState('All roles')
@@ -29,6 +30,20 @@ export function TeamPage({ members, onMembersChange, invitations, onInvitationsC
   const [selectedMember, setSelectedMember] = useState<TeamMember | null>(null)
   const [pendingAction, setPendingAction] = useState<{ member: TeamMember; kind: 'deactivate' | 'activate' | 'role'; roleId?: string } | null>(null)
 
+  const queryClient = useQueryClient()
+  const invitationsQuery = useQuery({ queryKey: ['business', 'team', 'invitations'], queryFn: listBusinessInvitations })
+  const invitations: TeamInvitation[] = (invitationsQuery.data?.data ?? []).filter((item) => !item.cancelled).map((item) => ({
+    id: item.id,
+    name: '',
+    email: item.email,
+    roleId: roles.find((role) => role.name === item.role)?.id ?? '',
+    message: '',
+    invitedAt: item.createdAt,
+    status: item.expired || item.deliveryStatus === 'failed' ? 'Expired' : 'Pending',
+  }))
+  const createInvitation = useMutation({ mutationFn: createBusinessInvitation, onSuccess: () => queryClient.invalidateQueries({ queryKey: ['business', 'team', 'invitations'] }) })
+  const resendInvitation = useMutation({ mutationFn: resendBusinessInvitation, onSuccess: () => queryClient.invalidateQueries({ queryKey: ['business', 'team', 'invitations'] }) })
+  const cancelInvitation = useMutation({ mutationFn: cancelBusinessInvitation, onSuccess: () => queryClient.invalidateQueries({ queryKey: ['business', 'team', 'invitations'] }) })
   const pendingInvitations = invitations.filter((invite) => invite.status === 'Pending')
   const activeCount = members.filter((member) => member.status === 'Active').length
   const inactiveCount = members.filter((member) => member.status === 'Inactive').length
@@ -46,27 +61,35 @@ export function TeamPage({ members, onMembersChange, invitations, onInvitationsC
   const currentPage = Math.min(page, totalPages)
   const pagedMembers = visible.slice((currentPage - 1) * pageSize, currentPage * pageSize)
 
-  function invite(values: { name: string; email: string; roleId: string; message: string }) {
-    const duplicate = [...members.map((member) => member.email), ...invitations.filter((item) => item.status === 'Pending').map((item) => item.email)].some((email) => email.toLocaleLowerCase() === values.email.toLocaleLowerCase())
+  async function invite(values: { name: string; email: string; roleId: string; message: string }) {
+    const duplicate = invitations.filter((item) => item.status === 'Pending').some((item) => item.email.toLocaleLowerCase() === values.email.toLocaleLowerCase())
     if (duplicate) {
-      onNotice('A team member or pending invitation already uses this email.')
-      return false
+      throw new Error('A team member or pending invitation already uses this email.')
     }
-    const invitation: TeamInvitation = { ...values, id: crypto.randomUUID(), invitedAt: new Date().toISOString(), status: 'Pending' }
-    onInvitationsChange((current) => [invitation, ...current])
-    onNotice(`Invitation prepared for ${values.email}. No email was sent.`)
+    const role = roles.find((candidate) => candidate.id === values.roleId)
+    if (!role) throw new Error('Choose a valid team role.')
+    await createInvitation.mutateAsync({ email: values.email, role: role.name })
+    onNotice(`Invitation email sent to ${values.email}.`)
     setInviteOpen(false)
     return true
   }
 
-  function resend(invitation: TeamInvitation) {
-    onInvitationsChange((current) => current.map((item) => item.id === invitation.id ? { ...item, invitedAt: new Date().toISOString(), status: 'Pending' } : item))
-    onNotice(`Invitation refreshed for ${invitation.email}. No email was sent.`)
+  async function resend(invitation: TeamInvitation) {
+    try {
+      await resendInvitation.mutateAsync(invitation.id)
+      onNotice(`Invitation email resent to ${invitation.email}.`)
+    } catch (error) {
+      onNotice(error instanceof AuthApiError ? error.message : error instanceof Error ? error.message : 'Invitation could not be resent.')
+    }
   }
 
-  function cancelInvite(invitation: TeamInvitation) {
-    onInvitationsChange((current) => current.filter((item) => item.id !== invitation.id))
-    onNotice(`Invitation for ${invitation.email} cancelled.`)
+  async function cancelInvite(invitation: TeamInvitation) {
+    try {
+      await cancelInvitation.mutateAsync(invitation.id)
+      onNotice(`Invitation for ${invitation.email} cancelled.`)
+    } catch (error) {
+      onNotice(error instanceof AuthApiError ? error.message : error instanceof Error ? error.message : 'Invitation could not be cancelled.')
+    }
   }
 
   function updateMemberRole(member: TeamMember, roleId: string) {
@@ -138,8 +161,8 @@ export function TeamPage({ members, onMembersChange, invitations, onInvitationsC
           })}
         </tbody></table>{!visible.length && <div className="module-empty"><span><Users size={18} /></span><strong>No team members match these filters.</strong></div>}</div>
         {visible.length > pageSize && <div className="module-pagination"><span>Showing {(currentPage - 1) * pageSize + 1}–{Math.min(currentPage * pageSize, visible.length)} of {visible.length}</span><button aria-label="Previous page" disabled={currentPage === 1} onClick={() => setPage(currentPage - 1)}><ChevronLeft size={16} /></button><strong>{currentPage} / {totalPages}</strong><button aria-label="Next page" disabled={currentPage === totalPages} onClick={() => setPage(currentPage + 1)}><ChevronRight size={16} /></button></div>}
-        <div className="team-invitations"><div className="team-subsection-heading"><div><h3>Invitations <span>{pendingInvitations.length}</span></h3><p>Pending invitations are local mock records only.</p></div><button className="button button-secondary" onClick={() => setInviteOpen(true)}><Plus size={14} /> Invite</button></div>
-          {pendingInvitations.length ? <div className="team-invitation-list">{pendingInvitations.map((invitation) => <InvitationRow key={invitation.id} invitation={invitation} role={roles.find((role) => role.id === invitation.roleId)} onResend={() => resend(invitation)} onCancel={() => cancelInvite(invitation)} />)}</div> : <div className="team-invitation-empty">No pending invitations.</div>}
+        <div className="team-invitations"><div className="team-subsection-heading"><div><h3>Invitations <span>{pendingInvitations.length}</span></h3><p>Invitation delivery and acceptance are managed through your SMEFlow account.</p></div><button className="button button-secondary" onClick={() => setInviteOpen(true)}><Plus size={14} /> Invite</button></div>
+          {invitationsQuery.isPending ? <div className="team-invitation-empty">Loading invitations…</div> : invitationsQuery.isError ? <div className="team-invitation-empty"><span role="alert">{invitationsQuery.error instanceof Error ? invitationsQuery.error.message : 'Invitations could not be loaded.'}</span><button className="button button-secondary" onClick={() => void invitationsQuery.refetch()}>Retry</button></div> : invitations.length ? <div className="team-invitation-list">{invitations.map((invitation) => <InvitationRow key={invitation.id} invitation={invitation} role={roles.find((role) => role.id === invitation.roleId)} onResend={() => void resend(invitation)} onCancel={() => void cancelInvite(invitation)} />)}</div> : <div className="team-invitation-empty">No pending invitations.</div>}
         </div>
       </>}
       {tab === 'Roles & permissions' && <div className="team-role-section">
@@ -147,34 +170,38 @@ export function TeamPage({ members, onMembersChange, invitations, onInvitationsC
         <div className="team-role-cards">{roles.map((role) => <article className="team-role-card" key={role.id}><div className="team-role-card-heading"><span className="team-role-icon"><ShieldCheck size={17} /></span><div><h3>{role.name}{role.protected && <span className="protected-role-label">Protected</span>}</h3><p>{role.description}</p></div><div className="team-role-actions"><button className="row-action" aria-label={`Edit ${role.name} role`} disabled={role.protected} onClick={() => setRoleEditor(role)}><Pencil size={14} /></button><button className="row-action danger-action" aria-label={`Remove ${role.name} role`} disabled={role.protected} onClick={() => removeRole(role)}><Trash2 size={14} /></button></div></div><div className="team-role-permission-summary">{permissionModules.filter((module) => role.permissions[module].view).slice(0, 5).map((module) => <span key={module}>{module}</span>)}{permissionModules.filter((module) => role.permissions[module].view).length > 5 && <small>+{permissionModules.filter((module) => role.permissions[module].view).length - 5} modules</small>}</div><div className="team-role-member-count">{members.filter((member) => member.roleId === role.id).length} members assigned</div></article>)}</div>
         <div className="permission-matrix-wrap"><h3>Permission matrix</h3><div className="relationship-table-scroll"><table className="relationship-table permission-matrix"><thead><tr><th>Module</th>{roles.map((role) => <th key={role.id}>{role.name}</th>)}</tr></thead><tbody>{permissionModules.map((module) => <tr key={module}><td><strong>{module}</strong></td>{roles.map((role) => <td key={role.id}><span className={role.permissions[module].view ? 'permission-yes' : 'permission-no'}>{role.permissions[module].view ? 'View' : '—'}</span><small>{role.permissions[module].manage ? 'Manage' : role.permissions[module].edit ? 'Edit' : role.permissions[module].create ? 'Create' : ''}</small></td>)}</tr>)}</tbody></table></div></div>
       </div>}
-      <p className="team-security-note"><KeyRound size={14} /> Frontend permissions are for demonstration. Enforce all authorization on the backend before production use.</p>
+      <p className="team-security-note"><KeyRound size={14} /> Invitation emails and server-side API permissions are enforced by SMEFlow.</p>
     </section>
-    {inviteOpen && <InviteModal roles={roles} members={members} invitations={invitations} onClose={() => setInviteOpen(false)} onSave={invite} />}
+    {inviteOpen && <InviteModal roles={roles} invitations={invitations} busy={createInvitation.isPending} onClose={() => setInviteOpen(false)} onSave={invite} />}
     {roleEditor && <RoleEditorModal role={roleEditor === 'new' ? null : roleEditor} onClose={() => setRoleEditor(null)} onSave={saveRole} />}
     {selectedMember && <MemberDetailsModal member={selectedMember} roles={roles} onClose={() => setSelectedMember(null)} onRoleChange={(roleId) => updateMemberRole(selectedMember, roleId)} onStatusChange={(kind) => setPendingAction({ member: selectedMember, kind })} />}
     {pendingAction && <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setPendingAction(null) }}><section className="modal-shell compact-modal" role="dialog" aria-modal="true" aria-labelledby="team-action-title"><h2 id="team-action-title">{pendingAction.kind === 'role' ? 'Change member role?' : `${pendingAction.kind === 'activate' ? 'Activate' : 'Deactivate'} member?`}</h2><p className="modal-description">{pendingAction.kind === 'role' ? `Change ${pendingAction.member.name} to ${roles.find((role) => role.id === pendingAction.roleId)?.name}?` : `${pendingAction.member.name}’s account access will be ${pendingAction.kind === 'activate' ? 'restored' : 'disabled'}.`}</p><div className="modal-actions"><button className="button button-secondary" onClick={() => setPendingAction(null)}>Cancel</button><button className="button button-primary" onClick={confirmMemberAction}>Confirm</button></div></section></div>}
   </section>
 }
 
-function InviteModal({ roles, members, invitations, onClose, onSave }: { roles: TeamRole[]; members: TeamMember[]; invitations: TeamInvitation[]; onClose: () => void; onSave: (values: { name: string; email: string; roleId: string; message: string }) => boolean }) {
+function InviteModal({ roles, invitations, busy: saving, onClose, onSave }: { roles: TeamRole[]; invitations: TeamInvitation[]; busy: boolean; onClose: () => void; onSave: (values: { name: string; email: string; roleId: string; message: string }) => Promise<boolean> }) {
   const [error, setError] = useState('')
-  function submit(event: FormEvent<HTMLFormElement>) {
+  async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const data = new FormData(event.currentTarget)
-    const name = String(data.get('name') ?? '').trim()
     const email = String(data.get('email') ?? '').trim()
     const roleId = String(data.get('roleId') ?? '')
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !roles.some((role) => role.id === roleId)) {
       setError('Enter a valid email address and choose a role.')
       return
     }
-    if ([...members.map((member) => member.email), ...invitations.filter((invite) => invite.status === 'Pending').map((invite) => invite.email)].some((address) => address.toLowerCase() === email.toLowerCase())) {
+    if (invitations.filter((invite) => invite.status === 'Pending').some((invite) => invite.email.toLowerCase() === email.toLowerCase())) {
       setError('A team member or pending invitation already uses this email.')
       return
     }
-    onSave({ name, email, roleId, message: String(data.get('message') ?? '').trim() })
+    setError('')
+    try {
+      await onSave({ name: '', email, roleId, message: '' })
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : 'Invitation could not be sent.')
+    }
   }
-  return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose() }}><section className="modal-shell module-modal" role="dialog" aria-modal="true" aria-labelledby="invite-title"><div className="modal-heading"><span className="modal-icon"><MailPlus size={18} /></span><button className="icon-button" aria-label="Close dialog" onClick={onClose}><X size={18} /></button></div><h2 id="invite-title">Invite team member</h2><p className="modal-description">Create a local invitation record. No email will be sent.</p><form className="relationship-form" onSubmit={submit}><label>Full name <span className="optional-label">Optional</span><input name="name" maxLength={100} placeholder="Invitee name" /></label><label>Email address <span className="required-mark">*</span><input name="email" type="email" maxLength={160} required placeholder="name@business.com" /></label><label>Assigned role <span className="required-mark">*</span><select name="roleId" defaultValue={roles.find((role) => role.name === 'Cashier')?.id ?? roles[0]?.id}>{roles.filter((role) => !role.protected).map((role) => <option key={role.id} value={role.id}>{role.name}</option>)}</select></label><label className="relationship-full">Optional message<textarea name="message" rows={3} maxLength={400} placeholder="Add a short welcome message" /></label>{error && <p className="field-error relationship-full">{error}</p>}<div className="modal-actions"><button type="button" className="button button-secondary" onClick={onClose}>Cancel</button><button className="button button-primary">Create invitation</button></div></form></section></div>
+  return <div className="modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose() }}><section className="modal-shell module-modal" role="dialog" aria-modal="true" aria-labelledby="invite-title"><div className="modal-heading"><span className="modal-icon"><MailPlus size={18} /></span><button className="icon-button" aria-label="Close dialog" onClick={onClose}><X size={18} /></button></div><h2 id="invite-title">Invite team member</h2><p className="modal-description">An invitation email will be sent to the address you provide.</p><form className="relationship-form" onSubmit={submit}><label>Email address <span className="required-mark">*</span><input name="email" type="email" maxLength={254} required placeholder="name@business.com" /></label><label>Assigned role <span className="required-mark">*</span><select name="roleId" defaultValue={roles.find((role) => role.name === 'Cashier')?.id ?? roles[0]?.id}>{roles.filter((role) => !role.protected).map((role) => <option key={role.id} value={role.id}>{role.name}</option>)}</select></label>{error && <p className="field-error relationship-full" role="alert">{error}</p>}<div className="modal-actions"><button type="button" className="button button-secondary" onClick={onClose}>Cancel</button><button disabled={saving} className="button button-primary">{saving ? 'Sending…' : 'Send invitation'}</button></div></form></section></div>
 }
 
 function RoleEditorModal({ role, onClose, onSave }: { role: TeamRole | null; onClose: () => void; onSave: (role: TeamRole) => boolean }) {

@@ -10,6 +10,7 @@ import type { AppConfig } from './config.js'
 import type { EmailService } from './email/emailService.js'
 import { csrfProtection, issueCsrfToken, setCsrfCookie } from './security/csrf.js'
 import { requireBusiness } from './middleware/tenant.js'
+import { requireBusinessRoutePermission } from './middleware/businessRoutePermission.js'
 import { createBusinessRouter } from './modules/business/router.js'
 import { createProductRouter } from './modules/products/router.js'
 import { createCustomersRouter } from './modules/customers/router.js'
@@ -24,6 +25,8 @@ import { createSettingsRouter } from './modules/settings/router.js'
 import { createNotificationsRouter } from './modules/notifications/router.js'
 import { createSupportRouter } from './modules/support/router.js'
 import { createSubscriptionsRouter } from './modules/subscriptions/router.js'
+import { createPlatformRouter } from './modules/platform/router.js'
+import { createStaffRouter } from './modules/staff/router.js'
 
 export function createApp(config: AppConfig, pool: Pool, email: EmailService) {
   const app = express()
@@ -36,7 +39,7 @@ export function createApp(config: AppConfig, pool: Pool, email: EmailService) {
     origin: config.FRONTEND_ORIGIN,
     credentials: true,
     methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'X-CSRF-Token'],
+    allowedHeaders: ['Content-Type', 'X-CSRF-Token', 'Idempotency-Key'],
   }))
   app.use(express.json({ limit: '32kb' }))
   app.use(cookieParser())
@@ -69,6 +72,9 @@ export function createApp(config: AppConfig, pool: Pool, email: EmailService) {
   })
 
   app.use('/api/auth', createAuthRouter(pool, email, config))
+  app.use('/api/platform/admin', createPlatformRouter(pool))
+  app.use('/api/v1/platform/admin', createPlatformRouter(pool))
+  app.use('/api/v1/staff', createStaffRouter(pool))
 
   app.get(['/api/business/context', '/api/v1/business/context'], async (request, response, next) => {
     const auth = request.session.auth
@@ -96,24 +102,25 @@ export function createApp(config: AppConfig, pool: Pool, email: EmailService) {
 
   const tenant = requireBusiness(pool)
   const featureRouters = [
-    ['/customers', createCustomersRouter(pool)],
-    ['/suppliers', createSuppliersRouter(pool)],
-    ['/expenses', createExpensesRouter(pool)],
-    ['/sales', createSalesRouter(pool)],
-    ['/invoices', createInvoicesRouter(pool)],
-    ['/dashboard', createDashboardRouter(pool)],
-    ['/reports', createReportsRouter(pool)],
-    ['/team', createTeamRouter(pool)],
-    ['/settings', createSettingsRouter(pool)],
-    ['/notifications', createNotificationsRouter(pool)],
-    ['/support', createSupportRouter(pool)],
-    ['/subscriptions', createSubscriptionsRouter(pool)],
-    ['/products', createProductRouter(pool)],
-    ['/business', createBusinessRouter(pool)],
+    ['/customers', 'customers', createCustomersRouter(pool)],
+    ['/suppliers', 'suppliers', createSuppliersRouter(pool)],
+    ['/expenses', 'expenses', createExpensesRouter(pool)],
+    ['/sales', 'sales', createSalesRouter(pool)],
+    ['/invoices', 'invoices', createInvoicesRouter(pool)],
+    ['/dashboard', 'dashboard', createDashboardRouter(pool)],
+    ['/reports', 'reports', createReportsRouter(pool)],
+    ['/team', 'team', createTeamRouter(pool, email, config.APP_BASE_URL)],
+    ['/settings', 'settings', createSettingsRouter(pool)],
+    ['/notifications', 'notifications', createNotificationsRouter(pool)],
+    ['/support', 'support', createSupportRouter(pool)],
+    ['/subscriptions', 'subscriptions', createSubscriptionsRouter(pool)],
+    ['/products', 'products', createProductRouter(pool)],
+    ['/business', 'business', createBusinessRouter(pool)],
   ] as const
-  for (const [path, router] of featureRouters) {
-    app.use(`/api/v1${path}`, tenant, router)
-    app.use(`/api${path}`, tenant, router)
+  for (const [path, permissionModule, router] of featureRouters) {
+    const permission = requireBusinessRoutePermission(pool, permissionModule)
+    app.use(`/api/v1${path}`, tenant, permission, router)
+    app.use(`/api${path}`, tenant, permission, router)
   }
 
   app.get('/api/health', (_request, response) => response.json({ status: 'ok' }))

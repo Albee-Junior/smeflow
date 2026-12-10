@@ -70,3 +70,14 @@ export function passwordResetEmail(fullName: string, link: string): Omit<AuthEma
     html: `<div style="font-family:Inter,Arial,sans-serif;background:#080d19;color:#e2e8f0;padding:32px"><div style="max-width:560px;margin:auto;background:#172235;border:1px solid #263449;border-radius:12px;padding:28px"><p style="color:#60a5fa;font-size:12px;font-weight:700">SMEFLOW</p><h1 style="font-size:24px">Reset your password</h1><p>Hello ${safeName}, use the button below to choose a new password.</p><p><a href="${escapeHtml(link)}" style="display:inline-block;background:#2563eb;color:#fff;text-decoration:none;padding:12px 18px;border-radius:7px">Reset password</a></p><p style="color:#94a3b8;font-size:13px">This link expires in 1 hour. If you did not request it, ignore this email.</p></div></div>`,
   }
 }
+
+export function businessInvitationEmail(businessName: string, role: string, link: string): Omit<AuthEmail, 'id' | 'to'> {
+  const safeBusinessName = escapeHtml(businessName)
+  const safeRole = escapeHtml(role)
+  const safeLink = escapeHtml(link)
+  return {
+    subject: `Invitation to join ${businessName} on SMEFlow`,
+    text: `You have been invited to join ${businessName} as ${role}.\n\nAccept the invitation within 7 days:\n${link}\n\nIf you do not have an SMEFlow account, create one with this email address before accepting.`,
+    html: `<div style="font-family:Inter,Arial,sans-serif;background:#080d19;color:#e2e8f0;padding:32px"><div style="max-width:560px;margin:auto;background:#172235;border:1px solid #263449;border-radius:12px;padding:28px"><p style="color:#60a5fa;font-size:12px;font-weight:700">SMEFLOW</p><h1 style="font-size:24px">Join ${safeBusinessName}</h1><p>You have been invited to join as <strong>${safeRole}</strong>.</p><p><a href="${safeLink}" style="display:inline-block;background:#2563eb;color:#fff;text-decoration:none;padding:12px 18px;border-radius:7px">Accept invitation</a></p><p style="color:#94a3b8;font-size:13px">This invitation expires in 7 days. Sign in or create your account using the invited email address.</p></div></div>`,
+  }
+}

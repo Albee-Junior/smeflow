@@ -48,7 +48,7 @@ export function createSupportRouter(pool: Pool) {
       if (!ticket.rowCount) { fail(response, 404, 'TICKET_NOT_FOUND', 'Support ticket not found.'); return }
       const messages = await pool.query(
         `SELECT id, user_id AS "userId", message, created_at AS "createdAt"
-         FROM support_messages WHERE business_id = $1 AND ticket_id = $2 ORDER BY created_at`,
+         FROM support_messages WHERE business_id = $1 AND ticket_id = $2 AND internal_note = false ORDER BY created_at`,
         [getBusinessId(response), request.params.id],
       )
       response.json({ success: true, data: messages.rows })

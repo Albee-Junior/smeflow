@@ -28,8 +28,8 @@ import { initialSuppliers, initialSupplierPurchases } from './features/suppliers
 import type { Customer } from './features/customers/types/customer'
 import type { Supplier } from './features/suppliers/types/supplier'
 import { getPaymentStatus, type RefundResult, type SaleCompletionResult, type StockMovement } from './types/sales'
-import { initialTeamMembers, initialTeamInvitations, initialTeamRoles } from './features/team/data/team'
-import type { TeamInvitation, TeamMember, TeamRole } from './features/team/types/team'
+import { initialTeamMembers, initialTeamRoles } from './features/team/data/team'
+import type { TeamMember, TeamRole } from './features/team/types/team'
 import { initialSubscription, initialBillingHistory } from './features/subscriptions/data/plans'
 import type { BillingRecord, SubscriptionState, UsageSnapshot } from './features/subscriptions/types/subscription'
 import { defaultSettings } from './features/settings/types/settings'
@@ -41,6 +41,9 @@ import { ForgotPasswordPage, LoginPage, RegisterPage, ResetPasswordPage, VerifyE
 const TeamPage = lazy(() => import('./features/team/pages/TeamPage').then((module) => ({ default: module.TeamPage })))
 const SettingsPage = lazy(() => import('./features/settings/pages/SettingsPage').then((module) => ({ default: module.SettingsPage })))
 const SubscriptionPage = lazy(() => import('./features/subscriptions/pages/SubscriptionPage').then((module) => ({ default: module.SubscriptionPage })))
+const PlatformAdminPage = lazy(() => import('./features/platform/pages/PlatformAdminPage').then((module) => ({ default: module.PlatformAdminPage })))
+const StaffPortalPage = lazy(() => import('./features/platform/pages/StaffPortalPage').then((module) => ({ default: module.StaffPortalPage })))
+const BusinessInvitationAcceptPage = lazy(() => import('./features/team/pages/BusinessInvitationAcceptPage').then((module) => ({ default: module.BusinessInvitationAcceptPage })))
 import { LandingPage } from './features/landing/pages/LandingPage'
 import { PublicInfoPage, type PublicInfoPageKind } from './features/public/pages/PublicInfoPages'
 import './App.css'
@@ -58,7 +61,6 @@ function ApplicationShell() {
   const [expenses, setExpenses] = useState<Expense[]>(initialExpenses)
   const [invoices, setInvoices] = useState<Invoice[]>(initialInvoices)
   const [teamMembers, setTeamMembers] = usePersistentState<TeamMember[]>('smeflow-team-members', initialTeamMembers)
-  const [teamInvitations, setTeamInvitations] = usePersistentState<TeamInvitation[]>('smeflow-team-invitations', initialTeamInvitations)
   const [teamRoles, setTeamRoles] = usePersistentState<TeamRole[]>('smeflow-team-roles', initialTeamRoles)
   const [settings, setSettings] = usePersistentState<AppSettings>('smeflow-settings', defaultSettings)
   const [subscription, setSubscription] = usePersistentState<SubscriptionState>('smeflow-subscription', initialSubscription)
@@ -217,7 +219,7 @@ function ApplicationShell() {
             <Route path="/expenses" element={<Suspense fallback={<div className="module-loading">Loading Expenses…</div>}><ExpensesPage expenses={expenses} onExpensesChange={setExpenses} suppliers={suppliers} onNotice={showNotice} /></Suspense>} />
             <Route path="/invoices" element={<Suspense fallback={<div className="module-loading">Loading Invoices…</div>}><InvoicesPage invoices={invoices} onInvoicesChange={setInvoices} customers={customers} products={products} onNotice={showNotice} /></Suspense>} />
             <Route path="/reports" element={<Suspense fallback={<div className="module-loading">Loading reports…</div>}><ReportsPage sales={sales} expenses={expenses} invoices={invoices} products={products} stockMovements={stockMovements} customers={customers} /></Suspense>} />
-            <Route path="/team" element={<Suspense fallback={<div className="module-loading">Loading team…</div>}><TeamPage members={teamMembers} onMembersChange={setTeamMembers} invitations={teamInvitations} onInvitationsChange={setTeamInvitations} roles={teamRoles} onRolesChange={setTeamRoles} onNotice={showNotice} /></Suspense>} />
+            <Route path="/team" element={<Suspense fallback={<div className="module-loading">Loading team…</div>}><TeamPage members={teamMembers} onMembersChange={setTeamMembers} roles={teamRoles} onRolesChange={setTeamRoles} onNotice={showNotice} /></Suspense>} />
             <Route path="/settings" element={<Suspense fallback={<div className="module-loading">Loading settings…</div>}><SettingsPage settings={settings} onSettingsChange={setSettings} onNotice={showNotice} /></Suspense>} />
             <Route path="/settings/:section" element={<Suspense fallback={<div className="module-loading">Loading settings…</div>}><SettingsPage settings={settings} onSettingsChange={setSettings} onNotice={showNotice} /></Suspense>} />
             <Route path="/pricing" element={<Suspense fallback={<div className="module-loading">Loading pricing…</div>}><SubscriptionPage subscription={subscription} onSubscriptionChange={setSubscription} billingHistory={billingHistory} onBillingHistoryChange={setBillingHistory} usage={usage} onNotice={showNotice} /></Suspense>} />
@@ -270,6 +272,12 @@ export default function App() {
 function PublicApplicationRouter() {
   const location = useLocation()
   const { session, loading, error, refresh } = useAuth()
+  if (location.pathname === '/staff' || location.pathname.startsWith('/staff/')) {
+    return <Suspense fallback={<div className="auth-guard-loading" role="status"><span /> Loading staff workspace…</div>}><StaffPortalPage /></Suspense>
+  }
+  if (location.pathname === '/platform/admin' || location.pathname.startsWith('/platform/admin/')) {
+    return <Suspense fallback={<div className="auth-guard-loading" role="status"><span /> Loading platform administration…</div>}><PlatformAdminPage /></Suspense>
+  }
   if (location.pathname === '/') return <LandingPage />
   if (location.pathname === '/help' || location.pathname === '/privacy' || location.pathname === '/terms') {
     return <PublicInfoPage page={location.pathname.slice(1) as PublicInfoPageKind} />
@@ -281,6 +289,7 @@ function PublicApplicationRouter() {
   if (location.pathname === '/reset-password') return <ResetPasswordPage />
   if (loading) return <div className="auth-guard-loading" role="status"><span /> Checking your SMEFlow session…</div>
   if (error) return <main className="auth-guard-error"><p className="eyebrow">CONNECTION ISSUE</p><h1>We couldn’t verify your session.</h1><p>{error} Check that the SMEFlow API is available, then try again.</p><button className="button button-primary" onClick={() => void refresh()}>Retry connection</button><a href="/">Return to SMEFlow</a></main>
+  if (location.pathname === '/invitations/accept') return <Suspense fallback={<div className="auth-guard-loading" role="status"><span /> Loading invitation…</div>}><BusinessInvitationAcceptPage /></Suspense>
   if (!session) return <Navigate to="/login" replace state={{ from: location }} />
   return <ApplicationShell />
 }

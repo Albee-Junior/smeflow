@@ -162,6 +162,90 @@ export function createAuthRouter(pool: Pool, email: EmailService, config: AppCon
     response.status(201).json({ message: 'Account created. Check your email to verify your address.', verificationRequired: true })
   })
 
+  router.post('/business-invitations/accept', verificationLimit, async (request, response, next) => {
+    const parsed = tokenSchema.safeParse(request.body)
+    if (!parsed.success) return validationError(response, parsed.error)
+    const userId = request.session.auth?.userId
+    if (!userId) {
+      response.status(401).json({ error: 'Sign in to accept this invitation.', code: 'unauthenticated' })
+      return
+    }
+
+    const client = await pool.connect()
+    try {
+      await client.query('BEGIN')
+      const user = await client.query<{ email: string; email_verified_at: Date | null; account_status: string }>(
+        'SELECT email, email_verified_at, account_status FROM users WHERE id = $1 FOR UPDATE',
+        [userId],
+      )
+      if (!user.rowCount || !user.rows[0]!.email_verified_at || user.rows[0]!.account_status !== 'active') {
+        await client.query('ROLLBACK')
+        response.status(403).json({ error: 'A verified, active account is required to accept an invitation.', code: 'account_not_eligible' })
+        return
+      }
+
+      const invitation = await client.query<{ id: string; business_id: string; email: string; role: string }>(
+        `SELECT id, business_id, email, role FROM business_invitations
+         WHERE token_hash = $1 AND accepted_at IS NULL AND cancelled_at IS NULL
+           AND expires_at > now() AND delivery_status = 'sent'
+         FOR UPDATE`,
+        [hashToken(parsed.data.token)],
+      )
+      if (!invitation.rowCount) {
+        await client.query('ROLLBACK')
+        response.status(410).json({ error: 'This invitation is invalid, expired or has already been used.', code: 'invitation_unavailable' })
+        return
+      }
+      const invite = invitation.rows[0]!
+      if (user.rows[0]!.email.toLowerCase() !== invite.email.toLowerCase()) {
+        await client.query('ROLLBACK')
+        response.status(403).json({ error: 'Sign in with the email address that received this invitation.', code: 'invitation_email_mismatch' })
+        return
+      }
+      const existing = await client.query(
+        'SELECT 1 FROM business_members WHERE business_id = $1 AND user_id = $2',
+        [invite.business_id, userId],
+      )
+      if (existing.rowCount) {
+        await client.query('ROLLBACK')
+        response.status(409).json({ error: 'This account is already a member of the business.', code: 'already_business_member' })
+        return
+      }
+      await client.query(
+        'INSERT INTO business_members(business_id, user_id, role) VALUES ($1,$2,$3)',
+        [invite.business_id, userId, invite.role],
+      )
+      await client.query(
+        'UPDATE business_invitations SET accepted_at = now() WHERE id = $1',
+        [invite.id],
+      )
+      await client.query(
+        `INSERT INTO audit_logs(business_id, user_id, action, resource_type, resource_id)
+         VALUES ($1,$2,'team.invitation_accepted','business_invitation',$3)`,
+        [invite.business_id, userId, invite.id],
+      )
+      await client.query(
+        `INSERT INTO notifications(business_id, user_id, title, message, type, metadata)
+         SELECT $1, invitation.invited_by, 'Team invitation accepted',
+           $2, 'team', jsonb_build_object('invitationId', $3::text)
+         FROM business_invitations invitation
+         WHERE invitation.id = $3::uuid AND invitation.invited_by IS NOT NULL`,
+        [invite.business_id, `${user.rows[0]!.email} accepted the team invitation.`, invite.id],
+      )
+      const business = await client.query<{ id: string; name: string }>(
+        'SELECT id, name FROM businesses WHERE id = $1',
+        [invite.business_id],
+      )
+      await client.query('COMMIT')
+      response.json({ success: true, data: { business: business.rows[0], role: invite.role } })
+    } catch (error) {
+      await client.query('ROLLBACK')
+      next(error)
+    } finally {
+      client.release()
+    }
+  })
+
   router.post('/login', loginLimit, async (request, response, next) => {
     const parsed = loginSchema.safeParse(request.body)
     if (!parsed.success) return validationError(response, parsed.error)
