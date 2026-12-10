@@ -1,0 +1,57 @@
+@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Inter:wght@400;500;600;700&display=swap');
+@import "tailwindcss";
+
+@theme {
+  --color-background: #080d19;
+  --color-sidebar: #101827;
+  --color-surface: #172235;
+  --color-primary: #2563eb;
+  --color-accent: #60a5fa;
+  --color-text-primary: #e2e8f0;
+  --color-text-secondary: #94a3b8;
+  --color-border: #263449;
+}
+
+:root {
+  font-family: Inter, "DM Sans", sans-serif;
+  color: #e2e8f0;
+  background: #080d19;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  font-optical-sizing: auto;
+  font-weight: 400;
+}
+
+* { box-sizing: border-box; }
+* {
+  scrollbar-color: #334155 #080d19;
+  scrollbar-width: thin;
+}
+*::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+*::-webkit-scrollbar-track,
+*::-webkit-scrollbar-corner {
+  background: #080d19;
+}
+*::-webkit-scrollbar-thumb {
+  border: 1px solid #080d19;
+  border-radius: 999px;
+  background: #334155;
+}
+*::-webkit-scrollbar-thumb:hover {
+  background: #475569;
+}
+body { margin: 0; min-width: 0; min-height: 100vh; background: #080d19; }
+button, input { font: inherit; }
+button { color: inherit; }
+button:focus-visible, a:focus-visible, input:focus-visible { outline: 2px solid #60a5fa; outline-offset: 2px; }
+::selection { color: #fff; background: #2563eb; }
+.smeflow-logo-mark { display: flex; width: 25px; height: 25px; flex: 0 0 auto; align-items: flex-end; gap: 3px; border-radius: 8px; background: #2563eb; padding: 6px; }
+.smeflow-logo-mark > span { display: block; width: 4px; border-radius: 3px; background: #fff; }
+.smeflow-logo-mark > span:nth-child(1) { height: 7px; opacity: .76; }
+.smeflow-logo-mark > span:nth-child(2) { height: 12px; }
+.smeflow-logo-mark > span:nth-child(3) { height: 9px; opacity: .88; }

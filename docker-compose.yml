@@ -1,0 +1,49 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: smeflow
+      POSTGRES_USER: smeflow
+      POSTGRES_PASSWORD: smeflow
+    ports:
+      - "55432:5432"
+    volumes:
+      - smeflow-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U smeflow -d smeflow"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    environment:
+      NODE_ENV: development
+      PORT: 4000
+      FRONTEND_ORIGIN: http://localhost:5173
+      DATABASE_URL: postgres://smeflow:smeflow@postgres:5432/smeflow
+      SESSION_SECRET: development-session-secret-change-before-production
+      CSRF_SECRET: development-csrf-secret-change-before-production
+      APP_BASE_URL: http://localhost:5173
+      EMAIL_FROM: SMEFlow <no-reply@localhost>
+    ports:
+      - "4000:4000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    environment:
+      VITE_API_PROXY_TARGET: http://backend:4000
+    ports:
+      - "5173:5173"
+    depends_on:
+      - backend
+
+volumes:
+  smeflow-postgres:
